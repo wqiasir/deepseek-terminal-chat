@@ -24,7 +24,7 @@
 ### 从源码安装（推荐开发使用）
 
 ```bash
-git clone <你的仓库地址>
+git clone https://github.com/wqiasir/deepseek-terminal-chat.git
 cd deepseek-chat
 pip install -e .
 ```
