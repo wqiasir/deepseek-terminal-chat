@@ -310,6 +310,45 @@ def handle_command(
     return True, messages, False
 
 
+def _make_key_bindings():
+    """Enter 提交；Ctrl+Enter（LF）或 Alt+Enter 换行。"""
+    from prompt_toolkit.key_binding import KeyBindings
+
+    kb = KeyBindings()
+
+    @kb.add("c-m")  # Enter：提交
+    def _submit(event):
+        event.current_buffer.validate_and_handle()
+
+    @kb.add("c-j")  # Ctrl+Enter（多数终端发送 LF）：插入换行
+    def _newline_ctrl(event):
+        event.current_buffer.insert_text("\n")
+
+    @kb.add("escape", "enter")  # Alt+Enter：插入换行（终端不区分 Ctrl+Enter 时用）
+    def _newline_alt(event):
+        event.current_buffer.insert_text("\n")
+
+    return kb
+
+
+def make_input_session():
+    """创建支持多行编辑与粘贴的输入会话；不可用时返回 None。"""
+    from prompt_toolkit import PromptSession
+
+    return PromptSession(
+        message="你：",
+        multiline=True,
+        key_bindings=_make_key_bindings(),
+    )
+
+
+def read_user_input(session) -> str:
+    """优先走多行会话；非 TTY 或初始化失败时回退到单行 input()。"""
+    if session is not None:
+        return session.prompt()
+    return input("你：")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -349,11 +388,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"（字段：{args.search_field or '未配置'}），"
         f"保留最近 {args.keep_turns} 轮，超过 {args.summarize_after} 轮触发摘要）"
     )
+    session = None
+    if sys.stdin.isatty():
+        try:
+            session = make_input_session()
+        except Exception as e:  # 缺少依赖或终端不支持时回退
+            print(f"[提示] 多行输入初始化失败，已回退单行：{e}", flush=True)
+
+    print("输入 Enter 发送；Ctrl+Enter 或 Alt+Enter 换行；支持多行粘贴。")
     print("输入 /help 查看命令，或 exit / quit / 退出 结束对话。\n")
 
     while True:
         try:
-            user_input = input("你：")
+            user_input = read_user_input(session)
         except (EOFError, KeyboardInterrupt):
             print("\n再见。")
             break
@@ -364,7 +411,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not user_input.strip():
             continue
 
-        if user_input.strip().startswith("/"):
+        stripped = user_input.strip()
+        if stripped.startswith("/") and "\n" not in stripped:
             _, messages, should_exit = handle_command(
                 user_input,
                 messages,
