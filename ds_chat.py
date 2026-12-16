@@ -22,11 +22,12 @@ DEFAULT_MODEL = "deepseek-flash"          # 当前官方推荐的 Flash 模型�
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_KEEP_TURNS = 6                    # 保留最近 N 轮不参与摘要
 DEFAULT_SUMMARIZE_AFTER = 12              # 总轮次超过此值时触发一次摘要
-DEFAULT_MAX_TOKENS = 8192                 # 非思考模式默认输出上限
+DEFAULT_MAX_TOKENS = 8192                 # 默认单次输出上限
 SUMMARY_PROMPT = (
     "请将以下对话历史压缩为一段简洁的摘要，保留关键事实、用户意图和已确认的结论。"
     "不要遗漏重要约束条件。只输出摘要正文，不要加标题或解释。"
 )
+SUMMARY_PREFIX = "以下是之前对话的摘要，供你参考：\n"  # 用于识别历史中的摘要消息
 COMMAND_HELP = """\
 可用命令（在对话中输入，以 / 开头）：
   /help      显示本帮助
@@ -167,7 +168,16 @@ def summarize_history(
         return history
 
     cut_index = user_indices[-keep_turns]  # 从此位置开始保留原文
-    to_summarize = history[:cut_index]
+    # 保留开头的用户系统提示词；历史摘要本身会参与下一轮摘要
+    preserved_system: list[dict] = []
+    for message in history:
+        if message["role"] != "system":
+            break
+        if (message.get("content") or "").startswith(SUMMARY_PREFIX):
+            break
+        preserved_system.append(message)
+    preserved_ids = {id(message) for message in preserved_system}
+    to_summarize = [m for m in history[:cut_index] if id(m) not in preserved_ids]
     to_keep = history[cut_index:]
 
     if not to_summarize:
@@ -188,6 +198,8 @@ def summarize_history(
             ],
             stream=False,
             max_tokens=1024,
+            # 摘要属于内部整理任务，不需要深度思考，避免浪费 token 和截断正文
+            extra_body={"thinking": {"type": "disabled"}},
         )
         summary = (resp.choices[0].message.content or "").strip()
     except (APIError, APIConnectionError) as e:
@@ -197,12 +209,10 @@ def summarize_history(
     if not summary:
         return history
 
-    # 用一条 system 消息承载摘要，放在保留原文之前
-    summarized = [
-        {"role": "system", "content": f"以下是之前对话的摘要，供你参考：\n{summary}"}
-    ]
+    # 用一条 system 消息承载摘要，保留原始系统提示和最近原文
+    summarized = [{"role": "system", "content": f"{SUMMARY_PREFIX}{summary}"}]
     print("[系统] 摘要已生成，较早的历史已被压缩。", flush=True)
-    return summarized + to_keep
+    return preserved_system + summarized + to_keep
 
 
 def _extract_citations(delta) -> list[dict]:
@@ -617,6 +627,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         stripped = user_input.strip()
         if stripped.startswith("/") and "\n" not in stripped:
+            previous_messages = messages
             _, messages, should_exit = handle_command(
                 user_input,
                 messages,
@@ -626,6 +637,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.summarize_after,
                 args.system,
             )
+            if current_session is not None and messages != previous_messages:
+                current_session["messages"] = messages
+                _save_sessions(sessions)
             if should_exit:
                 print("再见。")
                 break
