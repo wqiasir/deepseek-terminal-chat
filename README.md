@@ -1,25 +1,27 @@
 # ds-chat
 
-一个轻量的 **DeepSeek 终端聊天 CLI**：支持流式输出、深度思考/智能搜索开关、多行编辑与粘贴、历史会话自动保存与恢复。
+一个轻量的 **DeepSeek 终端聊天 CLI**：支持流式输出、深度思考、联网搜索与引用来源、多行编辑、历史会话自动保存与恢复。
 
-整个项目只有一个核心模块 `ds_chat.py`，依赖少、安装简单，适合在本地终端快速与 DeepSeek（或兼容 OpenAI 协议的服务）对话。
+整个项目只有一个核心模块 `ds_chat.py`，依赖少、安装简单，适合在本地终端快速与 DeepSeek 对话。
 
 ## 功能特性
 
-- **流式对话**：逐字输出回复，实时显示思考过程与 token 用量
-- **深度思考 / 智能搜索开关**：可通过参数开启或关闭，字段名可按后端实际支持情况配置
+- **流式对话**：逐字输出回复，实时显示思考过程、token 用量与联网搜索引用
+- **深度思考**：默认开启，可用 `--no-think` 关闭；使用官方 `thinking` 参数
+- **联网搜索**：默认关闭，可用 `--search` 开启；仅 `deepseek-flash` 支持
 - **多行输入**：支持多行编辑与多行粘贴，`Enter` 发送，`Ctrl+Enter` / `Alt+Enter` 换行
 - **斜杠命令**：对话中输入 `/help`、`/clear`、`/compact`、`/exit`
 - **历史会话**：每轮对话自动保存为 Markdown，支持 `--log` 查看与 `--resume` 恢复
-- **上下文压缩**：对话过长时自动摘要，也支持手动 `/compact`
-- **可配置模型**：支持通过 `-m` 切换模型与 `--base-url` 指向兼容服务
+- **上下文压缩**：对话过长时自动摘要，也支持手动 `/compact`；摘要保留系统提示词
+- **模型切换**：支持通过 `-m` 在 `deepseek-flash` 与 `deepseek-v4-pro` 之间切换
+- **引用来源**：搜索回答中的 URL 引用会在终端列出，并写入会话 Markdown
 
 ## 安装
 
 ### 环境要求
 
 - Python 3.9 及以上
-- 可访问 DeepSeek API（或兼容 OpenAI 协议的服务）
+- 可访问 DeepSeek API
 
 ### 从源码安装（推荐开发使用）
 
@@ -33,11 +35,7 @@ pip install -e .
 
 ### 仅安装依赖后运行
 
-如果不希望安装为命令，也可以直接运行脚本：
-
 ```bash
-pip install -r requirements.txt   # 若仓库提供
-# 或
 pip install "openai>=1.0" "prompt_toolkit>=3.0"
 python ds_chat.py
 ```
@@ -59,22 +57,35 @@ export DEEPSEEK_API_KEY="sk-xxxx"
 setx DEEPSEEK_API_KEY "sk-xxxx"
 ```
 
+也可以通过环境变量 `DEEPSEEK_BASE_URL` 或参数 `--base-url` 覆盖 API 地址；默认地址为 `https://api.deepseek.com`。
+
+> 说明：思考参数 `thinking` 和联网搜索工具 `deepseek_web_search` 是 DeepSeek 官方 API 的能力。如果 `--base-url` 指向其他兼容服务，需确认该服务是否支持这些扩展字段。
+
 ## 快速开始
 
 ```bash
-# 使用默认配置进入对话
+# 默认配置进入对话（deepseek-flash，思考开启，联网搜索关闭）
 ds-chat
 
-# 指定模型与系统提示
-ds-chat -m deepseek-flash --system "你是一个严谨的编程助手"
+# 使用其他模型（deepseek-v4-pro 不支持服务端联网搜索）
+ds-chat -m deepseek-v4-pro
 
-# 关闭深度思考，开启智能搜索
-ds-chat --no-think --search
+# 关闭深度思考
+ds-chat --no-think
+
+# 开启联网搜索（仅 deepseek-flash 支持）
+ds-chat --search
+
+# 联网搜索 + 非思考模式
+ds-chat --search --no-think
+
+# 指定系统提示
+ds-chat --system "你是一个严谨的编程助手"
 
 # 查看历史会话
 ds-chat --log
 
-# 按哈希恢复某次会话
+# 按哈希恢复历史会话
 ds-chat --resume d508e78fa0
 ```
 
@@ -82,37 +93,39 @@ ds-chat --resume d508e78fa0
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `-m, --model` | `deepseek-flash` | 模型名称 |
-| `--base-url` | `https://api.deepseek.com` | API 基础地址，可指向兼容服务 |
+| `-m, --model` | `deepseek-flash` | 模型名称；常用 `deepseek-flash`、`deepseek-v4-pro` |
+| `--base-url` | `https://api.deepseek.com` | API 基础地址，也可用 `DEEPSEEK_BASE_URL` 覆盖 |
 | `-k, --keep-turns` | `6` | 触发摘要时保留最近多少轮原文 |
-| `-s, --summarize-after` | `12` | 总轮次超过该值触发摘要；`0` 表示关闭 |
-| `--max-tokens` | `8192` | 单次回复最大输出 token 数 |
-| `--system` | 无 | 系统提示词，用于设定助手人设 |
+| `-s, --summarize-after` | `12` | 总轮次超过该值后触发摘要；`0` 表示关闭自动摘要 |
+| `--max-tokens` | `8192` | 单次回复的最大输出 token 数 |
+| `--system` | 无 | 系统提示词，用于设定助手人设；摘要后仍会保留 |
 | `--think / --no-think` | 开启 | 深度思考模式开关 |
-| `--search / --no-search` | 关闭 | 智能搜索模式开关 |
-| `--think-field` | 无 | 深度思考的请求字段名（后端真实字段） |
-| `--search-field` | 无 | 智能搜索的请求字段名（后端真实字段） |
-| `--think-model` | 无 | 开启深度思考时切换到的模型名 |
+| `--search / --no-search` | 关闭 | 联网搜索开关；仅 `deepseek-flash` 支持 |
 | `--show-reasoning / --no-show-reasoning` | 开启 | 是否打印思考过程 |
 | `--log` | 关闭 | 列出历史会话后退出 |
-| `--resume HASH` | 无 | 按哈希（可只给前缀）恢复历史会话 |
+| `--resume HASH` | 无 | 按哈希（可只给前缀）恢复历史会话；该会话序号会变为 1 |
 | `--api-key` | 无 | 显式传入 API Key |
 | `-h, --help` | - | 查看帮助 |
 
-> **关于深度思考与智能搜索**：这两个开关最终能否生效取决于你的后端是否支持对应字段。程序默认**不会透传**任何非标字段，避免后端返回 400。确认后端字段后，用 `--think-field` / `--search-field` 指定即可；也可以直接用 `--think-model` 切换到推理模型。
+> **关于深度思考与联网搜索**
+>
+> - `deepseek-flash` 支持思考/非思考两种模式；程序通过官方 `thinking` 参数控制。
+> - `deepseek-flash` 支持服务端联网搜索；搜索使用 `deepseek_web_search` 工具，由服务端自动完成，回答末尾会列出引用来源。
+> - `deepseek-v4-pro` 不支持服务端联网搜索；使用 `--search` 时程序会提示并忽略搜索开关，仍可正常对话。
+> - 历史摘要在内部使用非思考模式，减少额外耗时和 token 消耗。
 
 ## 斜杠命令
 
-在对话输入框中以 `/` 开头即可触发命令，命令不会发送给模型，也不消耗 token。
+对话输入框中以 `/` 开头即可触发命令，命令不会发送给模型，也不消耗 token。
 
 | 命令 | 作用 |
 |---|---|
 | `/help`（或 `/?`） | 显示命令帮助 |
-| `/clear`（或 `/reset`） | 清空当前上下文（保留系统提示） |
-| `/compact`（或 `/summarize`） | 立即压缩历史对话，保留最近 `--keep-turns` 轮 |
+| `/clear`（或 `/reset`） | 清空当前上下文（保留系统提示），并立即保存当前会话状态 |
+| `/compact`（或 `/summarize`） | 立即压缩历史对话，保留最近 `--keep-turns` 轮原文，并立即保存当前会话状态 |
 | `/exit`（或 `/quit`） | 退出对话 |
 
-也可以直接输入 `exit`、`quit`、`退出` 结束。
+也可以直接输入 `exit`、`quit`、`退出` 结束对话。
 
 ## 多行输入
 
@@ -140,7 +153,8 @@ history/
 ### Markdown 格式
 
 - 用户输入：右侧标注“用户”，正文用引用块美化
-- DeepSeek 输出：原文直接保存，不做改写
+- DeepSeek 输出：正文原样保存
+- 联网搜索回答末尾会追加引用来源列表
 
 示例：
 
@@ -150,7 +164,13 @@ history/
 > 请解释一下什么是流式输出
 
 流式输出是指服务端分帧持续推送内容，客户端边接收边渲染……
+
+**引用来源：**
+
+1. [示例标题](https://example.com/article)
 ```
+
+> 引用来源仅在开启联网搜索且服务端返回 citations 时写入。
 
 ### 查看与恢复
 
@@ -181,11 +201,23 @@ DeepSeek：
 DeepSeek：正文内容 // 输入 10 tokens，输出 20 tokens
 ```
 
-- 思考内容用 `***` 包裹
-- 思考结束后输出 `--- 思考过程结束 ---`
-- 正文结束后同一行给出 token 用量
+开启联网搜索并返回引用时，回答末尾会追加：
 
-关闭展示（`--no-show-reasoning`）时只输出正文与用量。
+```
+来源：
+  [1] 文档标题
+      https://example.com/page
+```
+
+当回复因达到 `--max-tokens` 被截断时，程序会输出提示：
+
+```
+[系统] 已达到 --max-tokens=8192 上限，回复可能被截断。
+```
+
+按 `Ctrl+C` 中断正在生成的回复时，本轮不会写入上下文和历史记录。
+
+关闭思考展示（`--no-show-reasoning`）时只输出正文与用量；但模型仍会进行思考，除非同时使用 `--no-think`。
 
 ## 项目结构
 
@@ -207,7 +239,7 @@ DeepSeek：正文内容 // 输入 10 tokens，输出 20 tokens
 | 变量 | 说明 |
 |---|---|
 | `DEEPSEEK_API_KEY` | API Key（推荐） |
-| `DEEPSEEK_BASE_URL` | 可选，脚本中用于覆盖默认地址（如自行扩展） |
+| `DEEPSEEK_BASE_URL` | 可选，覆盖默认 API 地址 |
 
 ## 常见问题
 
@@ -215,9 +247,21 @@ DeepSeek：正文内容 // 输入 10 tokens，输出 20 tokens
 
 通常是环境变量 `NO_PROXY` 中包含 `[::1]` 这类 IPv6 方括号写法，httpx 会将其误解析为非法端口。程序启动时会自动清理这类写法；若仍出现，可手动把 `NO_PROXY` 中的 `[::1]` 去掉。
 
-**Q：`--search` 打开了但没有联网搜索效果？**
+**Q：`--search` 开启后没有联网搜索？**
 
-DeepSeek 官方 API 没有标准的联网搜索布尔参数。是否生效取决于你的后端是否支持，需要用 `--search-field` 指定真实字段。
+联网搜索仅 `deepseek-flash` 支持；使用 `deepseek-v4-pro` 时程序会忽略 `--search` 并提示。若仍在使用旧版本的 `--search-field` 参数，请改用 `--search`。
+
+**Q：为什么 `--think-field`、`--search-field`、`--think-model` 不可用了？**
+
+DeepSeek 官方 API 已经提供明确的 `thinking` 参数和 `deepseek_web_search` 工具，旧的字段猜测参数已移除。思考/搜索请直接使用 `--think`/`--no-think` 和 `--search`/`--no-search`；切换模型请使用 `-m`。
+
+**Q：`--no-think` 和 `--no-show-reasoning` 有什么区别？**
+
+`--no-think` 会通过官方参数真正关闭模型的思考模式；`--no-show-reasoning` 只是不在终端显示思考过程，模型仍会思考。
+
+**Q：联网搜索的引用保存在哪里？**
+
+引用会在本次回答末尾显示在终端，并写入对应会话的 Markdown 文件；历史消息索引只保存纯对话内容。
 
 **Q：`Ctrl+Enter` 不换行？**
 
