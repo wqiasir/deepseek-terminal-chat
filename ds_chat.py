@@ -39,7 +39,7 @@ COMMAND_HELP = """\
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ds-chat",
-        description="与 DeepSeek 进行流式对话，支持模型切换和历史摘要。",
+        description="与 DeepSeek 进行流式对话，支持模型切换、深度思考、联网搜索和历史摘要。",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -49,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-url",
-        default=DEFAULT_BASE_URL,
-        help="API 基础地址，一般无需修改",
+        default=os.environ.get("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL,
+        help="API 基础地址，一般无需修改；也可用 DEEPSEEK_BASE_URL 环境变量覆盖",
     )
     parser.add_argument(
         "-k", "--keep-turns",
@@ -85,22 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--search",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="开启/关闭智能搜索模式（默认关闭，可用 --search 开启）",
-    )
-    parser.add_argument(
-        "--think-field",
-        default=None,
-        help="深度思考的请求字段名；未知时留空不传，避免后端返回 400",
-    )
-    parser.add_argument(
-        "--search-field",
-        default=None,
-        help="智能搜索的请求字段名；未知时留空不传，避免后端返回 400",
-    )
-    parser.add_argument(
-        "--think-model",
-        default=None,
-        help="开启深度思考时切换到的模型名；留空则沿用 --model",
+        help="开启/关闭联网搜索（默认关闭；仅 deepseek-flash 支持，可用 --search 开启）",
     )
     parser.add_argument(
         "--show-reasoning",
@@ -227,6 +212,7 @@ def stream_chat(
     max_tokens: int,
     show_reasoning: bool,
     extra_body: Optional[dict] = None,
+    tools: Optional[list] = None,
 ) -> tuple[str, Optional[dict]]:
     """流式请求并打印回复，返回 (完整回复文本, usage信息或None)。"""
     req = dict(
@@ -235,8 +221,9 @@ def stream_chat(
         stream=True,
         max_tokens=max_tokens,
         stream_options={"include_usage": True},  # 让最后一帧携带用量
-        tools=[{"type": "deepseek_web_search"}],  # 关键：声明联网搜索工具
     )
+    if tools:
+        req["tools"] = tools
     if extra_body:
         req["extra_body"] = extra_body
     stream = client.chat.completions.create(**req)
@@ -499,17 +486,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     client = make_client(api_key, args.base_url)
 
     model = args.model
-    if args.think and args.think_model:
-        model = args.think_model
+    if args.search and model == "deepseek-v4-pro":
+        print(
+            "[提示] deepseek-v4-pro 不支持服务端联网搜索，已忽略 --search；"
+            "联网搜索请使用 deepseek-flash。",
+            flush=True,
+        )
+        args.search = False
 
-    # 仅在明确给出后端真实字段时才透传，避免未知字段导致 400
-    extra_body: dict = {}
-    if args.think_field:
-        extra_body[args.think_field] = args.think
-    if args.search_field:
-        extra_body[args.search_field] = args.search
-    if not extra_body:
-        extra_body = None
+    # 官方思考模式参数：thinking 是对象而不是布尔值；默认开启。
+    extra_body: dict = {"thinking": {"type": "enabled" if args.think else "disabled"}}
+    tools = [{"type": "deepseek_web_search"}] if args.search else None
 
     sessions = _load_sessions()
     current_session = None
@@ -535,10 +522,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     print(
         f"已进入 ds-chat（模型：{model}，"
-        f"深度思考：{'开' if args.think else '关'}"
-        f"（字段：{args.think_field or '未配置'}），"
-        f"智能搜索：{'开' if args.search else '关'}"
-        f"（字段：{args.search_field or '未配置'}），"
+        f"深度思考：{'开' if args.think else '关'}，"
+        f"联网搜索：{'开' if args.search else '关'}，"
         f"保留最近 {args.keep_turns} 轮，超过 {args.summarize_after} 轮触发摘要）"
     )
     session = None
@@ -570,7 +555,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 user_input,
                 messages,
                 client,
-                args.model,
+                model,
                 args.keep_turns,
                 args.summarize_after,
                 args.system,
@@ -585,7 +570,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # 在请求前检查是否需要压缩历史
         messages = summarize_history(
             client,
-            args.model,
+            model,
             messages,
             args.keep_turns,
             args.summarize_after,
@@ -599,6 +584,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.max_tokens,
                 args.show_reasoning,
                 extra_body,
+                tools,
             )
         except (APIError, APIConnectionError) as e:
             print(f"\n[错误] 请求失败：{e}", flush=True)
