@@ -18,6 +18,13 @@ SUMMARY_PROMPT = (
     "请将以下对话历史压缩为一段简洁的摘要，保留关键事实、用户意图和已确认的结论。"
     "不要遗漏重要约束条件。只输出摘要正文，不要加标题或解释。"
 )
+COMMAND_HELP = """\
+可用命令（在对话中输入，以 / 开头）：
+  /help      显示本帮助
+  /clear     清空当前上下文（保留系统提示）
+  /compact   立即压缩历史对话，保留最近 keep-turns 轮原文
+  /exit      退出对话（也可输入 exit / quit / 退出）
+"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -136,19 +143,22 @@ def summarize_history(
     history: list[dict],
     keep_turns: int,
     summarize_after: int,
+    force: bool = False,
 ) -> list[dict]:
-    """当总轮次超过阈值时，把超出保留范围的部分压缩成一条摘要消息。"""
-    if summarize_after <= 0:
+    """超过阈值（或被 force 强制）时，把超出保留范围的历史压成一条摘要。"""
+    if not force and summarize_after <= 0:
         return history
 
     # 统计“轮次”：以 user 消息为界的对话回合数
     turns = sum(1 for m in history if m["role"] == "user")
-    if turns <= summarize_after:
+    if not force and turns <= summarize_after:
         return history
 
     # 找出需要保留的最近 keep_turns 轮
     user_indices = [i for i, m in enumerate(history) if m["role"] == "user"]
     if len(user_indices) <= keep_turns:
+        if force:
+            print("[系统] 当前对话轮次不足，无需压缩。", flush=True)
         return history
 
     cut_index = user_indices[-keep_turns]  # 从此位置开始保留原文
@@ -268,6 +278,38 @@ def stream_chat(
     return full_content, usage
 
 
+def handle_command(
+    line: str,
+    messages: list[dict],
+    client: OpenAI,
+    model: str,
+    keep_turns: int,
+    summarize_after: int,
+    system_prompt: Optional[str],
+) -> tuple[bool, list[dict], bool]:
+    """处理以 / 开头的命令，返回 (是否已处理, 新的 messages, 是否退出)。"""
+    cmd = line.strip().lower()
+    if cmd in ("/help", "/?"):
+        print(COMMAND_HELP, flush=True)
+        return True, messages, False
+    if cmd in ("/clear", "/reset"):
+        messages = (
+            [{"role": "system", "content": system_prompt}]
+            if system_prompt else []
+        )
+        print("[系统] 已清空当前上下文。", flush=True)
+        return True, messages, False
+    if cmd in ("/compact", "/summarize"):
+        messages = summarize_history(
+            client, model, messages, keep_turns, summarize_after, force=True
+        )
+        return True, messages, False
+    if cmd in ("/exit", "/quit"):
+        return True, messages, True
+    print(f"[系统] 未知命令：{cmd}，输入 /help 查看可用命令。", flush=True)
+    return True, messages, False
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -307,7 +349,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"（字段：{args.search_field or '未配置'}），"
         f"保留最近 {args.keep_turns} 轮，超过 {args.summarize_after} 轮触发摘要）"
     )
-    print("输入 exit / quit / 退出 结束对话。\n")
+    print("输入 /help 查看命令，或 exit / quit / 退出 结束对话。\n")
 
     while True:
         try:
@@ -320,6 +362,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("再见。")
             break
         if not user_input.strip():
+            continue
+
+        if user_input.strip().startswith("/"):
+            _, messages, should_exit = handle_command(
+                user_input,
+                messages,
+                client,
+                args.model,
+                args.keep_turns,
+                args.summarize_after,
+                args.system,
+            )
+            if should_exit:
+                print("再见。")
+                break
             continue
 
         messages.append({"role": "user", "content": user_input})
