@@ -15,7 +15,8 @@ from openai import OpenAI, APIError, APIConnectionError
 
 # ---------- 默认配置 ----------
 PROJECT_ROOT = Path(__file__).resolve().parent
-SESSION_INDEX = PROJECT_ROOT / "sessions_index.json"  # 序号/哈希/消息索引
+SESSION_DIR = PROJECT_ROOT / "history"                # 历史会话目录
+SESSION_INDEX = SESSION_DIR / "sessions_index.json"   # 序号/哈希/消息索引
 SESSION_TITLE_MAX = 24                                # 会话文件名截断长度
 DEFAULT_MODEL = "deepseek-flash"          # 当前官方推荐的 Flash 模型，1M 上下文
 DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -377,7 +378,26 @@ def _slugify_first_input(text: str) -> str:
     return slug[:SESSION_TITLE_MAX]
 
 
+def _migrate_legacy_sessions() -> None:
+    """把旧版放在项目根目录的会话与索引迁移到 history/。"""
+    legacy_index = PROJECT_ROOT / "sessions_index.json"
+    if not legacy_index.exists() or SESSION_INDEX.exists():
+        return
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(legacy_index.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for item in data.get("sessions", []):
+        name = item.get("file", "")
+        source = PROJECT_ROOT / name
+        if name and source.is_file():
+            source.replace(SESSION_DIR / name)
+    legacy_index.replace(SESSION_INDEX)
+
+
 def _load_sessions() -> list[dict]:
+    _migrate_legacy_sessions()
     if not SESSION_INDEX.exists():
         return []
     try:
@@ -390,6 +410,7 @@ def _load_sessions() -> list[dict]:
 
 
 def _save_sessions(sessions: list[dict]) -> None:
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
     SESSION_INDEX.write_text(
         json.dumps({"sessions": sessions}, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -403,7 +424,7 @@ def _new_session_hash() -> str:
 def _unique_session_file(slug: str) -> str:
     name = f"{slug}.md"
     index = 2
-    while (PROJECT_ROOT / name).exists():
+    while (SESSION_DIR / name).exists():
         name = f"{slug}-{index}.md"
         index += 1
     return name
@@ -504,7 +525,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         _promote_session(sessions, current_session)
         _save_sessions(sessions)
         messages = [dict(m) for m in current_session.get("messages", [])]
-        session_path = PROJECT_ROOT / current_session["file"]
+        session_path = SESSION_DIR / current_session["file"]
         print(f"已恢复会话：{current_session['file']}"
               f"（哈希 {current_session['hash']}，序号已置为 1）")
     else:
@@ -603,7 +624,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             for position, item in enumerate(sessions, 1):
                 item["order"] = position
             _save_sessions(sessions)
-            session_path = PROJECT_ROOT / filename
+            session_path = SESSION_DIR / filename
             _write_session_header(session_path, slug, current_session["hash"])
             print(f"\n[系统] 会话已保存：{filename}"
                   f"（哈希 {current_session['hash']}）", flush=True)
