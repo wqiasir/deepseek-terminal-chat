@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from openai import OpenAI, APIError, APIConnectionError
+from openai import OpenAI, APIError
 
 # ---------- 默认配置 ----------
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -202,7 +202,7 @@ def summarize_history(
             extra_body={"thinking": {"type": "disabled"}},
         )
         summary = (resp.choices[0].message.content or "").strip()
-    except (APIError, APIConnectionError) as e:
+    except APIError as e:
         print(f"[警告] 摘要生成失败，保留原始历史：{e}", flush=True)
         return history
 
@@ -666,7 +666,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 extra_body,
                 tools,
             )
-        except (APIError, APIConnectionError) as e:
+        except APIError as e:
             print(f"\n[错误] 请求失败：{e}", flush=True)
             messages.pop()  # 回滚本轮 user 消息，避免污染历史
             continue
