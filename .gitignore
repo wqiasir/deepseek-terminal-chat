@@ -10,3 +10,7 @@ venv/
 # 工具与本地状态
 .codeartsdoer/
 .security/
+# ds-chat 会话记录（根目录 .md 会话文件与索引）
+/sessions_index.json
+/*.md
+!README.md

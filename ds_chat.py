@@ -2,13 +2,21 @@
 """ds-chat：DeepSeek 流式对话 CLI，支持模型切换与历史摘要。"""
 
 import argparse
+import hashlib
+import json
 import os
+import re
 import sys
+import time
+from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI, APIError, APIConnectionError
 
 # ---------- 默认配置 ----------
+PROJECT_ROOT = Path(__file__).resolve().parent
+SESSION_INDEX = PROJECT_ROOT / "sessions_index.json"  # 序号/哈希/消息索引
+SESSION_TITLE_MAX = 24                                # 会话文件名截断长度
 DEFAULT_MODEL = "deepseek-flash"          # 当前官方推荐的 Flash 模型，1M 上下文
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_KEEP_TURNS = 6                    # 保留最近 N 轮不参与摘要
@@ -98,6 +106,17 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="是否打印思考过程（默认开启，可用 --no-show-reasoning 关闭）",
+    )
+    parser.add_argument(
+        "--log",
+        action="store_true",
+        help="列出历史会话（序号、文件名、哈希）后退出",
+    )
+    parser.add_argument(
+        "--resume",
+        metavar="HASH",
+        default=None,
+        help="按哈希（可只给前缀）恢复某次历史会话；该会话序号会变为 1",
     )
     parser.add_argument(
         "--api-key",
@@ -349,6 +368,97 @@ def read_user_input(session) -> str:
     return input("你：")
 
 
+def _slugify_first_input(text: str) -> str:
+    """把第一次用户输入压成可用于文件名的短标题。"""
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    slug = re.sub(r'[\\/:*?"<>|\s]+', "-", first_line).strip("-.")
+    if not slug:
+        slug = "未命名会话"
+    return slug[:SESSION_TITLE_MAX]
+
+
+def _load_sessions() -> list[dict]:
+    if not SESSION_INDEX.exists():
+        return []
+    try:
+        data = json.loads(SESSION_INDEX.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    sessions = data.get("sessions", [])
+    sessions.sort(key=lambda s: s.get("order", 0))
+    return sessions
+
+
+def _save_sessions(sessions: list[dict]) -> None:
+    SESSION_INDEX.write_text(
+        json.dumps({"sessions": sessions}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _new_session_hash() -> str:
+    return hashlib.sha256(f"{time.time_ns()}".encode()).hexdigest()[:10]
+
+
+def _unique_session_file(slug: str) -> str:
+    name = f"{slug}.md"
+    index = 2
+    while (PROJECT_ROOT / name).exists():
+        name = f"{slug}-{index}.md"
+        index += 1
+    return name
+
+
+def _promote_session(sessions: list[dict], target: dict) -> None:
+    """把目标会话提到最前并重新编号 1..n。"""
+    sessions.sort(key=lambda s: s.get("order", 0))
+    sessions.remove(target)
+    sessions.insert(0, target)
+    for position, item in enumerate(sessions, 1):
+        item["order"] = position
+
+
+def _find_session(sessions: list[dict], prefix: str) -> Optional[dict]:
+    prefix = prefix.strip().lower()
+    matches = [s for s in sessions if s.get("hash", "").lower().startswith(prefix)]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise ValueError(f"哈希前缀 {prefix} 匹配到多个会话，请输入更长的哈希")
+    return matches[0]
+
+
+def _print_sessions(sessions: list[dict]) -> None:
+    if not sessions:
+        print("暂无历史会话。")
+        return
+    print("序号\t会话文件\t哈希")
+    for item in sorted(sessions, key=lambda s: s.get("order", 0)):
+        print(f"{item['order']}\t{item['file']}\t{item['hash']}")
+
+
+def _write_session_header(path: Path, title: str, session_hash: str) -> None:
+    created = time.strftime("%Y-%m-%d %H:%M:%S")
+    path.write_text(
+        f"# {title}\n\n"
+        f"> 会话哈希：`{session_hash}`  \n"
+        f"> 创建时间：{created}\n\n---\n\n",
+        encoding="utf-8",
+    )
+
+
+def _append_turn(path: Path, user_text: str, assistant_text: str) -> None:
+    """用户输入做 Markdown 美化并在右侧标注“用户”；助手输出原样保存。"""
+    lines = ['<div align="right">🧑 用户</div>', ""]
+    quoted = user_text.splitlines() or [""]
+    lines.extend(f"> {line}" for line in quoted)
+    lines.append("")
+    lines.append(assistant_text)
+    lines.append("")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n\n---\n\n")
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -359,6 +469,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--summarize-after 不能为负数")
     if args.max_tokens < 1:
         parser.error("--max-tokens 必须 ≥ 1")
+
+    if args.log:
+        _print_sessions(_load_sessions())
+        return 0
 
     api_key = resolve_api_key(args.api_key)
     client = make_client(api_key, args.base_url)
@@ -376,9 +490,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not extra_body:
         extra_body = None
 
-    messages: list[dict] = []
-    if args.system:
-        messages.append({"role": "system", "content": args.system})
+    sessions = _load_sessions()
+    current_session = None
+    session_path: Optional[Path] = None
+
+    if args.resume:
+        try:
+            current_session = _find_session(sessions, args.resume)
+        except ValueError as e:
+            sys.exit(str(e))
+        if current_session is None:
+            sys.exit(f"未找到哈希匹配的会话：{args.resume}")
+        _promote_session(sessions, current_session)
+        _save_sessions(sessions)
+        messages = [dict(m) for m in current_session.get("messages", [])]
+        session_path = PROJECT_ROOT / current_session["file"]
+        print(f"已恢复会话：{current_session['file']}"
+              f"（哈希 {current_session['hash']}，序号已置为 1）")
+    else:
+        messages = []
+        if args.system:
+            messages.append({"role": "system", "content": args.system})
 
     print(
         f"已进入 ds-chat（模型：{model}，"
@@ -453,6 +585,34 @@ def main(argv: Optional[list[str]] = None) -> int:
             continue
 
         messages.append({"role": "assistant", "content": reply})
+
+        if current_session is None:
+            first_input = next(
+                (m["content"] for m in messages if m["role"] == "user"), ""
+            )
+            slug = _slugify_first_input(first_input)
+            filename = _unique_session_file(slug)
+            current_session = {
+                "order": 1,
+                "file": filename,
+                "hash": _new_session_hash(),
+                "messages": messages,
+                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            sessions.insert(0, current_session)
+            for position, item in enumerate(sessions, 1):
+                item["order"] = position
+            _save_sessions(sessions)
+            session_path = PROJECT_ROOT / filename
+            _write_session_header(session_path, slug, current_session["hash"])
+            print(f"\n[系统] 会话已保存：{filename}"
+                  f"（哈希 {current_session['hash']}）", flush=True)
+        else:
+            current_session["messages"] = messages
+            _save_sessions(sessions)
+
+        if session_path is not None:
+            _append_turn(session_path, user_input, reply)
 
 
     return 0
