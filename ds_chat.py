@@ -205,6 +205,34 @@ def summarize_history(
     return summarized + to_keep
 
 
+def _extract_citations(delta) -> list[dict]:
+    """从流式 delta 的 annotations 字段中提取 url_citation。"""
+    annotations = getattr(delta, "annotations", None)
+    if not annotations:
+        extra = getattr(delta, "model_extra", None) or {}
+        annotations = extra.get("annotations")
+    if not annotations:
+        return []
+
+    result: list[dict] = []
+    for annotation in annotations:
+        if hasattr(annotation, "model_dump"):
+            annotation = annotation.model_dump()
+        if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+            continue
+        data = annotation.get("url_citation") or {}
+        if hasattr(data, "model_dump"):
+            data = data.model_dump()
+        if not isinstance(data, dict):
+            continue
+        url = str(data.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(data.get("title") or url).strip()
+        result.append({"url": url, "title": title})
+    return result
+
+
 def stream_chat(
     client: OpenAI,
     model: str,
@@ -213,8 +241,11 @@ def stream_chat(
     show_reasoning: bool,
     extra_body: Optional[dict] = None,
     tools: Optional[list] = None,
-) -> tuple[str, Optional[dict]]:
-    """流式请求并打印回复，返回 (完整回复文本, usage信息或None)。"""
+) -> tuple[str, Optional[dict], list[dict], Optional[str], bool]:
+    """流式请求并打印回复。
+
+    返回 (完整回复文本, usage, 引用来源列表, finish_reason, 是否被用户中断)。
+    """
     req = dict(
         model=model,
         messages=messages,
@@ -226,16 +257,19 @@ def stream_chat(
         req["tools"] = tools
     if extra_body:
         req["extra_body"] = extra_body
-    stream = client.chat.completions.create(**req)
 
     full_content = ""
-    reasoning_buf = ""
     usage = None
+    citations: list[dict] = []
+    seen_urls: set[str] = set()
+    finish_reason = None
+    interrupted = False
     reasoning_started = False
     reasoning_closed = False
 
     print("DeepSeek：", end="", flush=True)
     try:
+        stream = client.chat.completions.create(**req)
         for chunk in stream:
             if chunk.usage:  # 最后一帧可能出现 usage
                 usage = chunk.usage.model_dump()
@@ -243,15 +277,22 @@ def stream_chat(
             if not chunk.choices:
                 continue
 
-            delta = chunk.choices[0].delta
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+            delta = choice.delta
 
-            # 思考过程单独收集，不混入最终答案；用 *** 包裹展示
+            for citation in _extract_citations(delta):
+                if citation["url"] not in seen_urls:
+                    seen_urls.add(citation["url"])
+                    citations.append(citation)
+
+            # 思考过程用 *** 包裹展示，不混入最终答案
             if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                 if not reasoning_started:
                     reasoning_started = True
                     if show_reasoning:
                         print("\n***", flush=True)
-                reasoning_buf += delta.reasoning_content
                 if show_reasoning:
                     print(delta.reasoning_content, end="", flush=True)
 
@@ -266,6 +307,7 @@ def stream_chat(
                 full_content += delta.content
                 print(delta.content, end="", flush=True)
     except KeyboardInterrupt:
+        interrupted = True
         print("\n[系统] 已中断本次回复。", flush=True)
     finally:
         # 流结束时思考块仍未收尾（例如只有思考没有正文）
@@ -282,7 +324,20 @@ def stream_chat(
     else:
         print()  # 换行
 
-    return full_content, usage
+    if finish_reason == "length":
+        print(
+            f"[系统] 已达到 --max-tokens={max_tokens} 上限，回复可能被截断。",
+            flush=True,
+        )
+    elif finish_reason and finish_reason != "stop":
+        print(f"[系统] 回复未正常结束（finish_reason={finish_reason}）。", flush=True)
+
+    if citations:
+        print("\n来源：", flush=True)
+        for index, citation in enumerate(citations, 1):
+            print(f"  [{index}] {citation['title']}\n      {citation['url']}", flush=True)
+
+    return full_content, usage, citations, finish_reason, interrupted
 
 
 def handle_command(
@@ -455,13 +510,24 @@ def _write_session_header(path: Path, title: str, session_hash: str) -> None:
     )
 
 
-def _append_turn(path: Path, user_text: str, assistant_text: str) -> None:
+def _append_turn(
+    path: Path,
+    user_text: str,
+    assistant_text: str,
+    citations: Optional[list[dict]] = None,
+) -> None:
     """用户输入做 Markdown 美化并在右侧标注“用户”；助手输出原样保存。"""
     lines = ['<div align="right">🧑 用户</div>', ""]
     quoted = user_text.splitlines() or [""]
     lines.extend(f"> {line}" for line in quoted)
     lines.append("")
     lines.append(assistant_text)
+    if citations:
+        lines.append("")
+        lines.append("**引用来源：**")
+        for index, citation in enumerate(citations, 1):
+            title = citation.get("title") or citation.get("url", "")
+            lines.append(f"{index}. [{title}]({citation.get('url', '')})")
     lines.append("")
     with path.open("a", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n\n---\n\n")
@@ -577,7 +643,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
 
         try:
-            reply, _ = stream_chat(
+            reply, _, citations, _, interrupted = stream_chat(
                 client,
                 model,
                 messages,
@@ -589,6 +655,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         except (APIError, APIConnectionError) as e:
             print(f"\n[错误] 请求失败：{e}", flush=True)
             messages.pop()  # 回滚本轮 user 消息，避免污染历史
+            continue
+
+        if interrupted:
+            messages.pop()  # 取消本轮，避免把不完整回复写入上下文和历史
             continue
 
         messages.append({"role": "assistant", "content": reply})
@@ -619,7 +689,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             _save_sessions(sessions)
 
         if session_path is not None:
-            _append_turn(session_path, user_input, reply)
+            _append_turn(session_path, user_input, reply, citations)
 
 
     return 0
