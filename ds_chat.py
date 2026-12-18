@@ -406,9 +406,10 @@ def _make_key_bindings():
 def make_input_session():
     """创建支持多行编辑与粘贴的输入会话；不可用时返回 None。"""
     from prompt_toolkit import PromptSession
+    from prompt_toolkit.formatted_text import HTML
 
     return PromptSession(
-        message="你：",
+        message=HTML("<ansigreen><b>【你】</b></ansigreen>："),
         multiline=True,
         key_bindings=_make_key_bindings(),
     )
@@ -418,7 +419,7 @@ def read_user_input(session) -> str:
     """优先走多行会话；非 TTY 或初始化失败时回退到单行 input()。"""
     if session is not None:
         return session.prompt()
-    return input("你：")
+    return input("【你】：")
 
 
 def _slugify_first_input(text: str) -> str:
